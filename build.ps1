@@ -19,11 +19,14 @@ if (-not (Test-Path $distDir)) {
 }
 
 $logicSrc = Join-Path $root 'src\AutoPauseLogic.cs'
+$configSrc = Join-Path $root 'src\AppConfig.cs'
+$audioSrc = Join-Path $root 'src\AudioSessionMonitor.cs'
+$manageFormSrc = Join-Path $root 'src\ManageAppsForm.cs'
 $testSrc = Join-Path $root 'tests\AutoPauseLogicTests.cs'
 $testExe = Join-Path $distDir 'pauto-tests.exe'
 
 Write-Host 'Compiling unit tests...'
-& $csc /nologo /target:exe /codepage:65001 /warnaserror /out:$testExe $logicSrc $testSrc
+& $csc /nologo /target:exe /codepage:65001 /warnaserror /out:$testExe $logicSrc $configSrc $testSrc
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
@@ -53,7 +56,7 @@ Write-Host 'Compiling dist\pauto.exe...'
     "/r:$fxDir\System.Runtime.InteropServices.WindowsRuntime.dll" `
     "/r:$winMdDir\Windows.Media.winmd" `
     "/r:$winMdDir\Windows.Foundation.winmd" `
-    $logicSrc $programSrc
+    $logicSrc $configSrc $audioSrc $manageFormSrc $programSrc
 
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE

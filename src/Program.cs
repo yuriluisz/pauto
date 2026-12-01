@@ -30,12 +30,26 @@ namespace Pauto
     internal sealed class MediaStateSnapshot
     {
         public bool AnyBrowserPlaying { get; private set; }
+        public bool AnyCustomAppPlaying { get; private set; }
+        public string ActiveCustomAppName { get; private set; }
         public bool SpotifastPlaying { get; private set; }
         public bool SpotifastExists { get; private set; }
 
-        public MediaStateSnapshot(bool anyBrowserPlaying, bool spotifastPlaying, bool spotifastExists)
+        public bool AnyTriggerPlaying
+        {
+            get { return AnyBrowserPlaying || AnyCustomAppPlaying; }
+        }
+
+        public MediaStateSnapshot(
+            bool anyBrowserPlaying,
+            bool anyCustomAppPlaying,
+            string activeCustomAppName,
+            bool spotifastPlaying,
+            bool spotifastExists)
         {
             AnyBrowserPlaying = anyBrowserPlaying;
+            AnyCustomAppPlaying = anyCustomAppPlaying;
+            ActiveCustomAppName = activeCustomAppName;
             SpotifastPlaying = spotifastPlaying;
             SpotifastExists = spotifastExists;
         }
@@ -96,14 +110,16 @@ namespace Pauto
             RefreshTrackedSessions();
         }
 
-        public MediaStateSnapshot CaptureState()
+        public MediaStateSnapshot CaptureState(ICollection<string> customApps)
         {
             if (_manager == null || _disposed)
             {
-                return new MediaStateSnapshot(false, false, false);
+                return new MediaStateSnapshot(false, false, null, false, false);
             }
 
             bool anyBrowserPlaying = false;
+            bool anyCustomPlaying = false;
+            string activeCustomApp = null;
             bool spotifastPlaying = false;
             bool spotifastExists = false;
 
@@ -111,12 +127,21 @@ namespace Pauto
             for (int i = 0; i < sessions.Count; i++)
             {
                 GlobalSystemMediaTransportControlsSession session = sessions[i];
-                SessionKind kind = SessionClassifier.Classify(SafeGetAppId(session));
+                string appId = SafeGetAppId(session);
+                SessionKind kind = SessionClassifier.Classify(appId, customApps);
                 bool isPlaying = IsPlaying(session);
 
                 if (kind == SessionKind.Browser && isPlaying)
                 {
                     anyBrowserPlaying = true;
+                }
+                else if (kind == SessionKind.CustomApp && isPlaying)
+                {
+                    anyCustomPlaying = true;
+                    if (activeCustomApp == null)
+                    {
+                        activeCustomApp = SessionClassifier.NormalizeProcessName(appId);
+                    }
                 }
                 else if (kind == SessionKind.Spotifast)
                 {
@@ -128,10 +153,10 @@ namespace Pauto
                 }
             }
 
-            return new MediaStateSnapshot(anyBrowserPlaying, spotifastPlaying, spotifastExists);
+            return new MediaStateSnapshot(anyBrowserPlaying, anyCustomPlaying, activeCustomApp, spotifastPlaying, spotifastExists);
         }
 
-        public List<SessionSnapshot> GetSnapshots()
+        public List<SessionSnapshot> GetSnapshots(ICollection<string> customApps)
         {
             var result = new List<SessionSnapshot>();
             if (_manager == null || _disposed)
@@ -144,7 +169,7 @@ namespace Pauto
             {
                 GlobalSystemMediaTransportControlsSession session = sessions[i];
                 string appId = SafeGetAppId(session);
-                SessionKind kind = SessionClassifier.Classify(appId);
+                SessionKind kind = SessionClassifier.Classify(appId, customApps);
                 string status = SafeGetPlaybackStatusText(session);
                 result.Add(new SessionSnapshot(appId, status, kind));
             }
@@ -507,14 +532,18 @@ namespace Pauto
     internal sealed class TrayApplicationContext : ApplicationContext
     {
         private readonly Control _marshalControl;
+        private readonly AppConfig _config;
         private readonly AutoPauseController _controller;
         private readonly SmtcBridge _bridge;
+        private readonly AudioSessionMonitor _audioMonitor;
         private readonly System.Windows.Forms.Timer _resumeTimer;
         private readonly System.Windows.Forms.Timer _safetyPollTimer;
+        private readonly System.Windows.Forms.Timer _audioPollTimer;
         private readonly NotifyIcon _notifyIcon;
         private readonly ToolStripMenuItem _statusItem;
         private readonly ToolStripMenuItem _enabledItem;
         private readonly ToolStripMenuItem _startupItem;
+        private readonly ToolStripMenuItem _manageAppsItem;
 
         private readonly Icon _activeIcon;
         private readonly Icon _pausedIcon;
@@ -523,6 +552,10 @@ namespace Pauto
         private bool _initialized;
         private bool _commandInFlight;
         private bool _exiting;
+        private bool _lastTriggerWasCustomApp;
+        private string _lastTriggerLabel;
+        private bool _lastWasapiPlaying;
+        private ManageAppsForm _openManageForm;
 
         public TrayApplicationContext()
         {
@@ -533,8 +566,10 @@ namespace Pauto
                 throw new InvalidOperationException("Failed to create UI marshalling handle.");
             }
 
+            _config = AppConfig.Load();
             _controller = new AutoPauseController();
             _bridge = new SmtcBridge(ScheduleEvaluation);
+            _audioMonitor = new AudioSessionMonitor();
 
             _resumeTimer = new System.Windows.Forms.Timer();
             _resumeTimer.Interval = AutoPauseController.ResumeDebounceMs;
@@ -544,6 +579,11 @@ namespace Pauto
             _safetyPollTimer = new System.Windows.Forms.Timer();
             _safetyPollTimer.Interval = 2000;
             _safetyPollTimer.Tick += OnSafetyPollTick;
+
+            // Lightweight WASAPI audio peak monitor for custom apps (e.g., DaVinci Resolve and other editors).
+            _audioPollTimer = new System.Windows.Forms.Timer();
+            _audioPollTimer.Interval = 150;
+            _audioPollTimer.Tick += OnAudioPollTick;
 
             _activeIcon = TrayIconFactory.Create(Color.FromArgb(34, 197, 94), false);
             _pausedIcon = TrayIconFactory.Create(Color.FromArgb(245, 158, 11), true);
@@ -555,6 +595,9 @@ namespace Pauto
             _enabledItem = new ToolStripMenuItem("Ativo");
             _enabledItem.Checked = true;
             _enabledItem.Click += OnToggleEnabledClick;
+
+            _manageAppsItem = new ToolStripMenuItem("Programas monitorados...");
+            _manageAppsItem.Click += OnManageAppsClick;
 
             _startupItem = new ToolStripMenuItem("Iniciar com o Windows");
             _startupItem.Checked = StartupManager.IsEnabled();
@@ -570,6 +613,7 @@ namespace Pauto
             menu.Items.Add(_statusItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_enabledItem);
+            menu.Items.Add(_manageAppsItem);
             menu.Items.Add(_startupItem);
             menu.Items.Add(inspectItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -585,6 +629,32 @@ namespace Pauto
             _marshalControl.BeginInvoke(new Action(StartMonitoring));
         }
 
+        private MediaStateSnapshot CaptureCombinedState()
+        {
+            MediaStateSnapshot smtc = _bridge.CaptureState(_config.CustomApps);
+
+            bool customPlaying = smtc.AnyCustomAppPlaying;
+            string customAppName = smtc.ActiveCustomAppName;
+
+            if (!customPlaying && _config.CustomApps.Count > 0)
+            {
+                string wasapiApp;
+                if (_audioMonitor.IsAnyCustomAppPlaying(_config.CustomApps, out wasapiApp))
+                {
+                    customPlaying = true;
+                    customAppName = wasapiApp;
+                }
+            }
+
+            _lastWasapiPlaying = customPlaying;
+            return new MediaStateSnapshot(
+                smtc.AnyBrowserPlaying,
+                customPlaying,
+                customAppName,
+                smtc.SpotifastPlaying,
+                smtc.SpotifastExists);
+        }
+
         private async void StartMonitoring()
         {
             try
@@ -596,10 +666,10 @@ namespace Pauto
                 }
 
                 _initialized = true;
-                MediaStateSnapshot initial = _bridge.CaptureState();
-                // Seed browser state without triggering a retroactive action on startup.
+                MediaStateSnapshot initial = CaptureCombinedState();
+                // Seed trigger state without triggering a retroactive action on startup.
                 _controller.SetEnabled(false);
-                _controller.Update(initial.AnyBrowserPlaying, initial.SpotifastPlaying, initial.SpotifastExists);
+                _controller.Update(initial.AnyTriggerPlaying, initial.SpotifastPlaying, initial.SpotifastExists, true);
                 _controller.SetEnabled(_enabledItem.Checked);
                 RefreshTrayStatus();
             }
@@ -633,6 +703,21 @@ namespace Pauto
             }
         }
 
+        private void OnAudioPollTick(object sender, EventArgs e)
+        {
+            if (_exiting || !_initialized || !_controller.Enabled || _commandInFlight)
+            {
+                return;
+            }
+
+            string activeApp;
+            bool nowPlaying = _audioMonitor.IsAnyCustomAppPlaying(_config.CustomApps, out activeApp);
+            if (nowPlaying != _lastWasapiPlaying)
+            {
+                EvaluateNow();
+            }
+        }
+
         private async void EvaluateNow()
         {
             if (_exiting || !_initialized || _commandInFlight)
@@ -640,11 +725,24 @@ namespace Pauto
                 return;
             }
 
-            MediaStateSnapshot state = _bridge.CaptureState();
+            MediaStateSnapshot state = CaptureCombinedState();
+            if (state.AnyCustomAppPlaying)
+            {
+                _lastTriggerWasCustomApp = true;
+                _lastTriggerLabel = string.IsNullOrEmpty(state.ActiveCustomAppName) ? "programa" : state.ActiveCustomAppName;
+            }
+            else if (state.AnyBrowserPlaying)
+            {
+                _lastTriggerWasCustomApp = false;
+                _lastTriggerLabel = "navegador";
+            }
+
+            bool allowAutoResume = !_lastTriggerWasCustomApp || _config.AutoResumeForCustomApps;
             PlaybackAction action = _controller.Update(
-                state.AnyBrowserPlaying,
+                state.AnyTriggerPlaying,
                 state.SpotifastPlaying,
-                state.SpotifastExists);
+                state.SpotifastExists,
+                allowAutoResume);
 
             await ExecuteActionAsync(action);
             RefreshTrayStatus();
@@ -659,9 +757,9 @@ namespace Pauto
                 return;
             }
 
-            MediaStateSnapshot state = _bridge.CaptureState();
+            MediaStateSnapshot state = CaptureCombinedState();
             PlaybackAction action = _controller.OnResumeTimerElapsed(
-                state.AnyBrowserPlaying,
+                state.AnyTriggerPlaying,
                 state.SpotifastPlaying,
                 state.SpotifastExists);
 
@@ -697,7 +795,7 @@ namespace Pauto
 
                         if (paused)
                         {
-                            MediaStateSnapshot after = _bridge.CaptureState();
+                            MediaStateSnapshot after = CaptureCombinedState();
                             _controller.NotifyPauseSucceeded(after.SpotifastPlaying);
                         }
                         else
@@ -713,6 +811,9 @@ namespace Pauto
 
                 case PlaybackAction.ScheduleResume:
                     _resumeTimer.Stop();
+                    _resumeTimer.Interval = _lastTriggerWasCustomApp
+                        ? AppConfig.ClampDebounce(_config.CustomAppDebounceMs)
+                        : AutoPauseController.ResumeDebounceMs;
                     _resumeTimer.Start();
                     break;
 
@@ -747,6 +848,8 @@ namespace Pauto
             }
 
             _safetyPollTimer.Enabled = _controller.Enabled && _controller.PausedByUs;
+            _audioPollTimer.Enabled = _initialized && _controller.Enabled && _config.CustomApps.Count > 0;
+            _manageAppsItem.Text = string.Format("Programas monitorados ({0})...", _config.CustomApps.Count);
 
             if (!_controller.Enabled)
             {
@@ -756,9 +859,10 @@ namespace Pauto
             }
             else if (_controller.PausedByUs)
             {
-                _statusItem.Text = "Status: Spotifast pausado pelo navegador";
+                string source = string.IsNullOrEmpty(_lastTriggerLabel) ? "mídia" : _lastTriggerLabel;
+                _statusItem.Text = "Status: Spotifast pausado (" + source + ")";
                 _notifyIcon.Icon = _pausedIcon;
-                _notifyIcon.Text = "pauto — Spotifast pausado";
+                _notifyIcon.Text = SafeNotifyText("pauto — Pausado (" + source + ")");
             }
             else
             {
@@ -766,6 +870,16 @@ namespace Pauto
                 _notifyIcon.Icon = _activeIcon;
                 _notifyIcon.Text = "pauto — Monitorando";
             }
+        }
+
+        private static string SafeNotifyText(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length <= 63)
+            {
+                return text;
+            }
+
+            return text.Substring(0, 60) + "...";
         }
 
         private void OnToggleEnabledClick(object sender, EventArgs e)
@@ -781,13 +895,45 @@ namespace Pauto
 
             if (nextEnabled && _initialized)
             {
-                MediaStateSnapshot state = _bridge.CaptureState();
+                MediaStateSnapshot state = CaptureCombinedState();
                 _controller.SetEnabled(false);
-                _controller.Update(state.AnyBrowserPlaying, state.SpotifastPlaying, state.SpotifastExists);
+                _controller.Update(state.AnyTriggerPlaying, state.SpotifastPlaying, state.SpotifastExists, true);
                 _controller.SetEnabled(true);
             }
 
             RefreshTrayStatus();
+        }
+
+        private void OnManageAppsClick(object sender, EventArgs e)
+        {
+            if (_openManageForm != null && !_openManageForm.IsDisposed)
+            {
+                _openManageForm.Activate();
+                return;
+            }
+
+            using (var form = new ManageAppsForm(_config, delegate { return _audioMonitor.GetAudioSessions(_config.CustomApps); }))
+            {
+                _openManageForm = form;
+                DialogResult result = form.ShowDialog();
+                _openManageForm = null;
+
+                if (result == DialogResult.OK)
+                {
+                    _config.CustomApps.Clear();
+                    if (form.ResultApps != null)
+                    {
+                        _config.CustomApps.AddRange(form.ResultApps);
+                    }
+
+                    _config.AutoResumeForCustomApps = form.ResultAutoResume;
+                    _config.CustomAppDebounceMs = AppConfig.ClampDebounce(form.ResultDebounceMs);
+                    _config.Save();
+
+                    RefreshTrayStatus();
+                    EvaluateNow();
+                }
+            }
         }
 
         private void OnToggleStartupClick(object sender, EventArgs e)
@@ -809,23 +955,40 @@ namespace Pauto
 
         private void OnInspectSessionsClick(object sender, EventArgs e)
         {
-            List<SessionSnapshot> sessions = _bridge.GetSnapshots();
+            List<SessionSnapshot> sessions = _bridge.GetSnapshots(_config.CustomApps);
+            List<AudioSessionInfo> audioSessions = _audioMonitor.GetAudioSessions(_config.CustomApps);
             var sb = new StringBuilder();
 
+            sb.AppendLine("Sessões SMTC (navegadores e Spotifast):");
             if (sessions.Count == 0)
             {
-                sb.AppendLine("Nenhuma sessão de mídia ativa no Windows (SMTC) agora.");
-                sb.AppendLine();
-                sb.AppendLine("Dê play em uma música no Spotifast ou em um vídeo no navegador para aparecer aqui.");
+                sb.AppendLine("  (nenhuma ativa agora)");
             }
             else
             {
-                sb.AppendLine("Sessões detectadas no Windows (SMTC):");
-                sb.AppendLine();
                 for (int i = 0; i < sessions.Count; i++)
                 {
                     SessionSnapshot s = sessions[i];
-                    sb.AppendLine(string.Format("- {0}  [{1}]  ({2})", s.AppId, s.Kind, s.Status));
+                    sb.AppendLine(string.Format("  - {0}  [{1}]  ({2})", s.AppId, s.Kind, s.Status));
+                }
+            }
+
+            sb.AppendLine();
+            sb.AppendLine("Mixer de Áudio do Windows (WASAPI):");
+            if (audioSessions.Count == 0)
+            {
+                sb.AppendLine("  (nenhum programa no mixer agora)");
+            }
+            else
+            {
+                for (int i = 0; i < audioSessions.Count; i++)
+                {
+                    AudioSessionInfo a = audioSessions[i];
+                    string tag = a.MatchesCustomApp ? "MONITORADO" : "ignorado";
+                    string state = a.IsEmittingAudio
+                        ? string.Format("TOCANDO ({0:0.00})", a.PeakValue)
+                        : (a.IsActive ? "silêncio" : "inativo");
+                    sb.AppendLine(string.Format("  - {0}  [{1}]  ({2})", a.ProcessName, tag, state));
                 }
             }
 
@@ -847,8 +1010,11 @@ namespace Pauto
             _exiting = true;
             _resumeTimer.Stop();
             _safetyPollTimer.Stop();
+            _audioPollTimer.Stop();
             _resumeTimer.Dispose();
             _safetyPollTimer.Dispose();
+            _audioPollTimer.Dispose();
+            _audioMonitor.Dispose();
             _bridge.Dispose();
 
             _notifyIcon.Visible = false;
