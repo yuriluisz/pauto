@@ -25,6 +25,9 @@ namespace Pauto.Tests
             Run("Spotifast closing before debounce elapses cancels resume cleanly", TestSpotifastClosedBeforeResume);
             Run("Failed pause command does not claim ownership", TestPauseFailedDoesNotClaimOwnership);
             Run("Disabling clears state and re-enabling starts cleanly", TestDisableAndReenable);
+            Run("Classifier matches custom apps with or without .exe and paths", TestCustomAppMatching);
+            Run("AutoPauseController respects allowAutoResume=false (pause-only mode)", TestPauseOnlyModeForCustomApps);
+            Run("AppConfig parses custom apps, debounce and auto-resume flags", TestAppConfigParse);
 
             Console.WriteLine(string.Format("Result: {0} passed, {1} failed.", _passed, _failed));
             return _failed == 0 ? 0 : 1;
@@ -273,6 +276,58 @@ namespace Pauto.Tests
             AssertEqual(PlaybackAction.None, ctrl.Update(true, true, true), "already playing after re-enable");
             AssertEqual(PlaybackAction.None, ctrl.Update(false, true, true), "browser stops");
             AssertEqual(PlaybackAction.PauseSpotifast, ctrl.Update(true, true, true), "next browser play pauses again");
+        }
+
+        private static void TestCustomAppMatching()
+        {
+            var customApps = new List<string> { "Resolve", "Adobe Premiere Pro.exe", "CapCut" };
+
+            AssertEqual(true, SessionClassifier.MatchesCustomApp("Resolve", customApps), "exact Resolve");
+            AssertEqual(true, SessionClassifier.MatchesCustomApp("resolve.exe", customApps), "lowercase resolve.exe");
+            AssertEqual(true, SessionClassifier.MatchesCustomApp(@"C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe", customApps), "full path Resolve");
+            AssertEqual(true, SessionClassifier.MatchesCustomApp("Adobe Premiere Pro", customApps), "Premiere without .exe");
+            AssertEqual(true, SessionClassifier.MatchesCustomApp("CapCut.exe", customApps), "CapCut.exe");
+            AssertEqual(false, SessionClassifier.MatchesCustomApp("ResolveHelper", customApps), "partial name must not match");
+            AssertEqual(false, SessionClassifier.MatchesCustomApp("Discord.exe", customApps), "unlisted app");
+
+            AssertEqual(SessionKind.CustomApp, SessionClassifier.Classify("Resolve.exe", customApps), "Classify returns CustomApp");
+            AssertEqual(SessionKind.Spotifast, SessionClassifier.Classify("spotifast.exe", customApps), "Spotifast takes precedence");
+            AssertEqual(SessionKind.Browser, SessionClassifier.Classify("chrome.exe", customApps), "Browser takes precedence");
+        }
+
+        private static void TestPauseOnlyModeForCustomApps()
+        {
+            var ctrl = new AutoPauseController();
+
+            AssertEqual(PlaybackAction.PauseSpotifast, ctrl.Update(true, true, true, false), "custom app starts playing");
+            ctrl.NotifyPauseSucceeded();
+            AssertEqual(true, ctrl.PausedByUs, "PausedByUs claimed");
+
+            AssertEqual(PlaybackAction.None, ctrl.Update(true, false, true, false), "Spotifast confirms paused");
+            AssertEqual(PlaybackAction.None, ctrl.Update(false, false, true, false), "custom app stops with allowAutoResume=false");
+            AssertEqual(false, ctrl.PausedByUs, "ownership cleared without scheduling resume");
+            AssertEqual(false, ctrl.ResumePending, "no resume scheduled");
+        }
+
+        private static void TestAppConfigParse()
+        {
+            string[] lines = new string[]
+            {
+                "# comment",
+                "auto_resume_custom=false",
+                "custom_debounce_ms=2200",
+                "app=Resolve.exe",
+                "app=resolve",
+                "app=CapCut",
+                "app="
+            };
+
+            AppConfig cfg = AppConfig.Parse(lines);
+            AssertEqual(false, cfg.AutoResumeForCustomApps, "AutoResumeForCustomApps");
+            AssertEqual(2200, cfg.CustomAppDebounceMs, "CustomAppDebounceMs");
+            AssertEqual(2, cfg.CustomApps.Count, "deduplicated app count");
+            AssertEqual("Resolve", cfg.CustomApps[0], "first normalized app");
+            AssertEqual("CapCut", cfg.CustomApps[1], "second normalized app");
         }
     }
 }

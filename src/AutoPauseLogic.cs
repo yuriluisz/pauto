@@ -7,7 +7,8 @@ namespace Pauto
     {
         Other,
         Browser,
-        Spotifast
+        Spotifast,
+        CustomApp
     }
 
     public enum PlaybackAction
@@ -46,6 +47,11 @@ namespace Pauto
 
         public static SessionKind Classify(string appUserModelId)
         {
+            return Classify(appUserModelId, null);
+        }
+
+        public static SessionKind Classify(string appUserModelId, ICollection<string> customApps)
+        {
             if (string.IsNullOrWhiteSpace(appUserModelId))
             {
                 return SessionKind.Other;
@@ -65,7 +71,75 @@ namespace Pauto
                 }
             }
 
+            if (MatchesCustomApp(appUserModelId, customApps))
+            {
+                return SessionKind.CustomApp;
+            }
+
             return SessionKind.Other;
+        }
+
+        public static string NormalizeProcessName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = value.Trim().Trim('"');
+            int lastSlash = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
+            if (lastSlash >= 0 && lastSlash < trimmed.Length - 1)
+            {
+                trimmed = trimmed.Substring(lastSlash + 1);
+            }
+
+            if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                trimmed = trimmed.Substring(0, trimmed.Length - 4);
+            }
+
+            return trimmed.Trim();
+        }
+
+        public static bool MatchesCustomApp(string processNameOrId, ICollection<string> customApps)
+        {
+            if (string.IsNullOrWhiteSpace(processNameOrId) || customApps == null || customApps.Count == 0)
+            {
+                return false;
+            }
+
+            string normalizedTarget = NormalizeProcessName(processNameOrId);
+            if (string.IsNullOrEmpty(normalizedTarget))
+            {
+                return false;
+            }
+
+            foreach (string rawEntry in customApps)
+            {
+                string entry = NormalizeProcessName(rawEntry);
+                if (string.IsNullOrEmpty(entry))
+                {
+                    continue;
+                }
+
+                if (string.Equals(normalizedTarget, entry, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                // Also handle AUMIDs like "Vendor.App_hash!Resolve"
+                int bangIndex = normalizedTarget.LastIndexOf('!');
+                if (bangIndex >= 0 && bangIndex < normalizedTarget.Length - 1)
+                {
+                    string afterBang = normalizedTarget.Substring(bangIndex + 1).Trim();
+                    if (string.Equals(afterBang, entry, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
     }
 
@@ -86,6 +160,11 @@ namespace Pauto
         }
 
         public PlaybackAction Update(bool anyBrowserPlaying, bool spotifastPlaying, bool spotifastExists)
+        {
+            return Update(anyBrowserPlaying, spotifastPlaying, spotifastExists, true);
+        }
+
+        public PlaybackAction Update(bool anyBrowserPlaying, bool spotifastPlaying, bool spotifastExists, bool allowAutoResume)
         {
             bool prevBrowserPlaying = _wasBrowserPlaying;
             _wasBrowserPlaying = anyBrowserPlaying;
@@ -132,6 +211,13 @@ namespace Pauto
             {
                 if (!PausedByUs)
                 {
+                    return PlaybackAction.None;
+                }
+
+                if (!allowAutoResume)
+                {
+                    PausedByUs = false;
+                    _awaitingPauseConfirmation = false;
                     return PlaybackAction.None;
                 }
 
